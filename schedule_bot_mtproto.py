@@ -22,8 +22,9 @@ tg://proxy?... из канала-источника, проверяет их п�
   PROXY_AUTOSWITCH     0 — выключить автосмену (по умолчанию включена)
   PROXY_CHECK_INTERVAL как часто проверять живость прокси, секунд (по умолчанию 30)
   PROXY_STATE_FILE     файл с запомненным прокси (по умолчанию proxy_state.json)
-  PARSING_MTPRTO   канал, который надо парсить через тот же прокси, например @dednonka
-                   (или ссылка t.me/dednonka). Не задан — парсер канала выключен.
+  PROXY_VIA_ACCOUNT 1 — читать канал-источник прокси через свой аккаунт Telegram (если t.me не открывается)
+  PARSING_MTPRTO   (необязательно) читать и показывать посты ДРУГОГО канала, например @dednonka.
+                   Не задан — парсер канала выключен, если не включён PROXY_VIA_ACCOUNT.
   PARSING_LIMIT    сколько последних постов держать в памяти (по умолчанию 20)
   PARSING_INTERVAL как часто проверять канал, секунд (по умолчанию 300)
   PARSING_SESSION  имя файла сессии парсера (по умолчанию parser_session)
@@ -33,6 +34,11 @@ tg://proxy?... из канала-источника, проверяет их п�
 Команда в боте: /channel (или /news) — показать последние посты канала.
 Запуск:  python schedule_bot_mtproto.py
 """
+import warnings
+
+# Telethon пишет это предупреждение, когда не стоит python-socks, но для MTProto-прокси он не нужен
+warnings.filterwarnings("ignore", message=".*proxy argument will be ignored.*")
+
 import asyncio
 import base64
 import html as htmllib
@@ -198,6 +204,8 @@ client = TelegramClient(
 
 BAD: dict = {}                     # прокси -> когда не заработал (не пробуем повторно 10 минут)
 ROTATE_LOCK = None                 # создаётся в main(), внутри event loop
+STOP = None                        # asyncio.Event «остановиться», создаётся в main()
+LOOP = None
 parser_ready = False               # запущен ли клиент парсера канала
 
 
@@ -346,7 +354,10 @@ async def connect_with_failover():
 
 # ───────────────────── парсер Telegram-канала через тот же прокси ─────────────────────
 
-PARSING_CHANNEL = _channel_name(os.getenv("PARSING_MTPRTO"))
+# чтение канала через аккаунт включается галочкой PROXY_VIA_ACCOUNT (канал — тот же PROXY_SOURCE);
+# PARSING_MTPRTO остаётся для тех, кто хочет читать посты другого канала
+PARSING_CHANNEL = _channel_name(os.getenv("PARSING_MTPRTO")) or (
+    _channel_name(PROXY_SOURCE) if os.getenv("PROXY_VIA_ACCOUNT") == "1" else None)
 PARSING_LIMIT = int(os.getenv("PARSING_LIMIT", "20"))
 PARSING_INTERVAL = int(os.getenv("PARSING_INTERVAL", "300"))
 PARSING_SESSION = os.getenv("PARSING_SESSION", "parser_session")
@@ -455,29 +466,8 @@ async def on_message(event):
 @client.on(events.CallbackQuery)
 async def on_callback(event):
     try:
-        kind, *a = event.data.decode().split(":")
-        if kind == "back":
-            res = await asyncio.to_thread(sb.screen_dates)
-        elif kind == "find":
-            res = sb.screen_find_grades()
-        elif kind == "hol":
-            res = sb.screen_holidays()
-        elif kind == "fg":
-            res = sb.screen_find_letters(a[0])
-        elif kind == "fl":
-            res = sb.screen_find_subjects(a[0], a[1])
-        elif kind == "fs":
-            res = sb.screen_next_lesson(a[0], a[1], a[2])
-        elif kind == "wk":
-            res = sb.screen_weekdays(a[0])
-        elif kind == "d":
-            res = sb.screen_grades(a[0])
-        elif kind == "g":
-            res = sb.screen_letters(a[0], a[1])
-        elif kind == "c":
-            res = sb.screen_schedule(a[0], a[1], a[2])
-        else:
-            res = None
+        # screen_dates() ходит за погодой в сеть — поэтому весь разбор в потоке
+        res = await asyncio.to_thread(sb.route_callback, event.data.decode())
         if res is None:
             await event.answer("Это расписание уже удалили, нажми /start", alert=True)
             return
@@ -514,8 +504,10 @@ async def channel_refresher():
 
 
 async def main():
-    global ROTATE_LOCK, parser_ready
+    global ROTATE_LOCK, parser_ready, STOP, LOOP
     ROTATE_LOCK = asyncio.Lock()
+    STOP = asyncio.Event()
+    LOOP = asyncio.get_running_loop()
     await connect_with_failover()
     me = await client.get_me()
     log.info("Бот запущен через MTProto-прокси %s:%s: @%s", CURRENT[0], CURRENT[1], me.username)
@@ -529,8 +521,38 @@ async def main():
     if PROXY_AUTOSWITCH:
         asyncio.create_task(proxy_watchdog())
     # run_until_disconnected() здесь нельзя: при смене прокси клиент переподключается,
-    # и оно бы завершило программу. Просто живём вечно.
-    await asyncio.Event().wait()
+    # и оно бы завершило программу. Живём, пока не попросят остановиться (request_stop).
+    await STOP.wait()
+    for c in (client, parser_client if parser_ready else None):
+        if c is not None:
+            try:
+                await asyncio.wait_for(c.disconnect(), 10)
+            except Exception:
+                pass
+
+
+def request_stop():
+    """Мягкая остановка для запуска внутри приложения (Android)."""
+    if LOOP is not None and STOP is not None:
+        LOOP.call_soon_threadsafe(STOP.set)
+
+
+def entry():
+    """Запуск из лаунчера внутри приложения: в потоке, на его собственном цикле событий."""
+    logging.basicConfig(level=logging.INFO)
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(main())
+    finally:
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
 
 
 if __name__ == "__main__":

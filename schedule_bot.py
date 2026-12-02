@@ -33,9 +33,13 @@ from urllib.parse import quote
 import openpyxl
 import requests
 
+import sources
+
 def load_holidays():
     """Загружает календарь заново, чтобы изменения school_calendar.py
     подхватывались без старого значения, если модуль был уже импортирован."""
+    if "HOLIDAYS" in os.environ:            # задано в настройках лаунчера (может быть пустым = без каникул)
+        return sources.parse_holidays(os.environ["HOLIDAYS"])[0]
     try:
         import school_calendar as cal
         cal = importlib.reload(cal)
@@ -47,9 +51,38 @@ def load_holidays():
 HOLIDAYS = load_holidays()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-FOLDER = "5U6H/ddj3h89S9"
+
+
+def parse_mail_folder(value):
+    """https://cloud.mail.ru/public/5U6H/ddj3h89S9  ->  '5U6H/ddj3h89S9' (или уже готовое '5U6H/ddj3h89S9')."""
+    value = str(value or "").strip()
+    m = re.search(r"cloud\.mail\.ru/public/([^/\s?#]+/[^/\s?#]+)", value)
+    if m:
+        return m.group(1)
+    return value if re.fullmatch(r"[^/\s?#]+/[^/\s?#]+", value) else None
+
+
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+
+
+def _env_float(name, default):
+    try:
+        return float(str(os.getenv(name, "") or default).replace(",", "."))
+    except ValueError:
+        return default
+
+
+# источник расписания: SCHEDULE_LINK (её задаёт лаунчер), раньше — MAIL_LINK; если ничего нет — старая папка
+SOURCE_KIND, SOURCE_DATA = sources.detect(os.getenv("SCHEDULE_LINK") or os.getenv("MAIL_LINK"))
+if not SOURCE_KIND:
+    SOURCE_KIND, SOURCE_DATA = "mail", "5U6H/ddj3h89S9"
+FOLDER = SOURCE_DATA if SOURCE_KIND == "mail" else ""
 PAGE_URL = f"https://cloud.mail.ru/public/{FOLDER}"
-REFRESH_SECONDS = 600
+REFRESH_SECONDS = _env_int("REFRESH_SECONDS", 600)
 
 HEADERS = {
     "User-Agent": (
@@ -68,7 +101,7 @@ WEEKDAY_NAMES = ["понедельник", "вторник", "среда", "че
 WEEKDAY_ORDER = {name: i for i, name in enumerate(WEEKDAY_NAMES)}
 
 # Екатеринбургское время: UTC+5. Так отсчёты не зависят от часового пояса Android/Termux.
-EKB_TZ = timezone(timedelta(hours=5))
+EKB_TZ = timezone(timedelta(hours=_env_int("TZ_OFFSET_HOURS", 5)))
 
 
 def today_ekb() -> date:
@@ -135,7 +168,8 @@ SESSION.trust_env = False   # не использовать системный �
 # раньше — у многих провайдеров РФ к нему просто не достучаться (таймауты/
 # обрыв TLS), а wttr.in в такой же ситуации отвечает нормально.
 
-KURGAN_LAT, KURGAN_LON = 55.4410, 65.3411
+KURGAN_LAT = _env_float("WEATHER_LAT", 55.4410)     # по умолчанию Курган
+KURGAN_LON = _env_float("WEATHER_LON", 65.3411)
 WEATHER_TTL = 900  # 15 минут — не дёргать wttr.in на каждый /start
 _weather_cache = {"ts": 0.0, "text": None}
 
@@ -219,7 +253,13 @@ def weather_line():
 # ───────────────────────── 1. Облако Mail.ru ─────────────────────────
 
 def list_folder():
-    """Возвращает [(имя_файла, [список_возможных_ссылок_для_скачивания])]."""
+    """Возвращает [(имя_файла, [список_возможных_ссылок_для_скачивания])] из выбранного источника."""
+    if SOURCE_KIND != "mail":
+        return sources.list_source(SOURCE_KIND, SOURCE_DATA, SESSION, HEADERS)
+    return _list_mail()
+
+
+def _list_mail():
     r = SESSION.get(PAGE_URL, headers=HEADERS, timeout=20)
     r.raise_for_status()
     page = r.text
@@ -254,6 +294,16 @@ def list_folder():
 def download(links):
     last = None
     for url in links:
+        if url.startswith("file://"):                       # файл на самом устройстве
+            try:
+                with open(url[7:], "rb") as fh:
+                    data = fh.read()
+                if data[:2] == b"PK":
+                    return data
+                last = f"не xlsx: {url}"
+            except OSError as e:
+                last = str(e)
+            continue
         try:
             r = SESSION.get(url, headers=HEADERS, timeout=30)
             if r.status_code == 200 and r.content[:2] == b"PK":  # xlsx = zip
@@ -604,6 +654,11 @@ def subject_rooms(raw):
     return out
 
 
+def _unslash_gym(raw):
+    """«с/з» = спортзал, а не разделитель подгрупп: «ФК 1 с/з» -> «ФК 1 зал»."""
+    return re.sub(r"(?<![а-яё])с\s*/\s*з(?![а-яё])", " зал ", str(raw or ""), flags=re.I)
+
+
 def _subject_parts(raw):
     """Разбирает ячейку на части по '/'.
 
@@ -614,12 +669,13 @@ def _subject_parts(raw):
     Поэтому 'ин(м)/ит' — это два разных предмета: иностранный язык у 1-й
     подгруппы и ИТ у 2-й. Они должны быть двумя отдельными кнопками.
     """
+    raw = _unslash_gym(raw)
     return str(raw or '').strip().split('/')
 
 
 def _clean_subject_part(part):
     """Оставляет только название предмета из одной части ячейки."""
-    part = str(part or '').strip()
+    part = _unslash_gym(part).strip()
     if not part:
         return ''
     part = re.sub(r'\d+', ' ', part)
@@ -897,6 +953,7 @@ def screen_dates():
     items = sorted(list(SCHEDULES.values()), key=lambda x: x["sort"])
     buttons = [btn(s["title"], f"d:{s['sid']}") for s in items]
     extra = [[btn("🔎 Когда следующий урок?", "find")]]
+    extra += [[btn("🏫 У каких классов есть урок?", "q")]]
     extra += [[btn("🏖 Каникулы", "hol")]]
     extra += [[btn(f"📚 {wf['title']}", f"wk:{wf['key']}")] for wf in WEEK_FILES.values()]
     if not buttons and len(extra) == 1:
@@ -1032,6 +1089,238 @@ def screen_schedule(sid, grade, letter):
     return "\n".join(lines), markup
 
 
+# ───────────────────────── «У каких классов есть урок» ─────────────────────────
+
+def is_combined(raw) -> bool:
+    """Совмещённая ячейка: через '/' записано несколько уроков/подгрупп
+    («кит50/нем65», «труд16/труд8»). «с/з» (спортзал) совмещённым не считается."""
+    return "/" in _unslash_gym(raw)
+
+
+def day_subjects(sid):
+    """Предметы выбранного дня (только одиночные уроки, без «Разговоров о важном»
+    и «России — моих горизонтов»), отсортированные по алфавиту. None — дня нет."""
+    s = by_sid(sid)
+    if not s:
+        return None
+    found = {}
+    for info in s["data"].values():
+        for _num, _t, subj in info.get("lessons", []):
+            if is_combined(subj) or is_daily_banner(subj):
+                continue
+            label = _clean_subject_part(subj)
+            if label:
+                found.setdefault(label.casefold(), label)
+    return [found[k] for k in sorted(found)]
+
+
+# запасное правило смен, если в названии листа нет «1 смена» / «2 смена»
+def _parse_class_list(value):
+    """'5,7,9,10,11,8ю' -> ({5, 7, 9, 10, 11}, {(8, 'ю')}): целые классы и отдельные параллели."""
+    grades, classes = set(), set()
+    for tok in re.split(r"[\s,;]+", str(value or "").casefold()):
+        m = re.fullmatch(r"(\d{1,2})([а-яёa-z]\d?)?", tok)
+        if not m:
+            continue
+        if m.group(2):
+            classes.add((int(m.group(1)), m.group(2).translate(LAT2CYR)))
+        else:
+            grades.add(int(m.group(1)))
+    return grades, classes
+
+
+SHIFT1_GRADES, SHIFT1_CLASSES = _parse_class_list(os.getenv("SHIFT1_CLASSES") or "5,7,9,10,11,8ю")
+SHIFT2_GRADES, SHIFT2_CLASSES = _parse_class_list(os.getenv("SHIFT2_CLASSES") or "6,8")
+
+
+def shift_of(sheet_title, grade, letter):
+    """-> (номер смены или None, подпись). Сначала смотрим на название листа («1 смена»),
+    если там смены нет — по классу: 1 смена: 5, 7, 9, 10, 11 и 8ю; 2 смена: 6 и остальные 8-е."""
+    t = str(sheet_title or "").casefold()
+    m = re.search(r"([12])\s*смен", t)
+    if m:
+        return int(m.group(1)), f"{m.group(1)} смена"
+    g, l = int(grade), str(letter).casefold()
+    # отдельный класс (8ю) важнее целой параллели (8)
+    if (g, l) in SHIFT1_CLASSES:
+        return 1, "1 смена"
+    if (g, l) in SHIFT2_CLASSES:
+        return 2, "2 смена"
+    if g in SHIFT1_GRADES:
+        return 1, "1 смена"
+    if g in SHIFT2_GRADES:
+        return 2, "2 смена"
+    return None, str(sheet_title or "Остальные")
+
+
+def classes_with_lesson(sid, subject):
+    """У каких классов в выбранный день есть этот предмет (только одиночные уроки).
+
+    -> список записей {"cls": (класс, буква), "shift": (№, подпись), "num", "time", "rooms"},
+    по одной на каждый урок; None, если расписания нет."""
+    s = by_sid(sid)
+    if not s:
+        return None
+    target = str(subject or "").casefold()
+    out = []
+    for (grade, letter), info in sorted(s["data"].items()):
+        shift = shift_of(info.get("shift"), grade, letter)
+        for num, t, subj in info.get("lessons", []):
+            if is_combined(subj) or is_daily_banner(subj):
+                continue
+            if _clean_subject_part(subj).casefold() == target:
+                out.append({"cls": (grade, letter), "shift": shift, "num": num,
+                            "time": t, "rooms": subject_rooms(subj)})
+    return out
+
+
+def _room_key(room):
+    return (0, int(room), room) if room.isdigit() else ((1, 0, room) if room else (2, 0, ""))
+
+
+def format_by_shift_and_room(entries):
+    """{подпись смены: [строки]} — внутри смены кабинеты по возрастанию,
+    в кабинете уроки строго по очереди (по номеру/времени урока)."""
+    shifts = {}
+    for e in entries:
+        room = "/".join(e["rooms"])
+        shifts.setdefault(e["shift"], {}).setdefault(room, []).append(e)
+    blocks = {}
+    for shift in sorted(shifts, key=lambda x: (x[0] is None, x[0] or 0, x[1])):
+        lines = []
+        for room in sorted(shifts[shift], key=_room_key):
+            lines.append(f"🚪 <u>каб. {htmllib.escape(room)}</u>" if room else "🚪 <u>кабинет не указан</u>")
+            for e in sorted(shifts[shift][room],
+                            key=lambda e: (e["num"], lesson_start_minutes(e["time"]) or 0, e["cls"])):
+                g, l = e["cls"]
+                lines.append(f"<b>{g}{htmllib.escape(l)}</b> — {e['num']} ур. {htmllib.escape(fmt_time(e['time']))}")
+        blocks[shift[1]] = lines
+    return blocks
+
+
+def screen_q_source():
+    buttons = [[btn(f"📚 Общий: {wf['title']}", f"qw:{wf['key']}")] for wf in WEEK_FILES.values()]
+    if SCHEDULES:
+        buttons.append([btn("📅 Отдельные дни (файлы на дату)", "qd")])
+    buttons.append([btn("🏠 К датам", "back")])
+    if len(buttons) == 1:
+        return "Пока расписаний в папке нет — попробуй чуть позже.", kb([], extra_rows=buttons)
+    return (
+        "🔎 <b>У каких классов есть урок?</b>\nПо какому файлу смотрим?\n\n"
+        "<i>«Общий» — один файл на всю неделю, «отдельные дни» — файлы, выложенные на конкретную дату.</i>",
+        kb([], extra_rows=buttons),
+    )
+
+
+def screen_q_weekdays(file_key):
+    wf = week_file_by_key(file_key)
+    if not wf:
+        return None
+    days = sorted(wf["days"].keys(), key=lambda w: WEEKDAY_ORDER.get(w, 99))
+    buttons = [btn(canon_weekday(w), f"qx:w~{file_key}~{w}") for w in days]
+    return (
+        f"🔎 <b>{htmllib.escape(wf['title'])}</b>\nКакой день недели?",
+        kb(buttons, per_row=3, extra_rows=[[btn("⬅️ Назад", "q"), btn("🏠 К датам", "back")]]),
+    )
+
+
+def screen_q_dates():
+    items = sorted(SCHEDULES.values(), key=lambda x: x["sort"])
+    if not items:
+        return None
+    return (
+        "🔎 <b>Отдельные дни</b>\nЗа какое число?",
+        kb([btn(i["title"], f"qx:{i['sid']}") for i in items], per_row=2,
+           extra_rows=[[btn("⬅️ Назад", "q"), btn("🏠 К датам", "back")]]),
+    )
+
+
+def _q_back(sid):
+    return f"qw:{sid.split('~', 2)[1]}" if sid.startswith("w~") else "qd"
+
+
+def screen_q_subjects(sid):
+    s = by_sid(sid)
+    subjects = day_subjects(sid)
+    if s is None or subjects is None:
+        return None
+    nav = [[btn("⬅️ Назад", _q_back(sid)), btn("🏠 К датам", "back")]]
+    if not subjects:
+        return f"🔎 {htmllib.escape(s['title'])}\nОдиночных уроков не нашлось.", kb([], extra_rows=nav)
+    buttons = [btn(sub, f"qr:{sid}:{i}") for i, sub in enumerate(subjects)]
+    return (
+        f"🔎 <b>{htmllib.escape(s['title'])}</b>\nКакой предмет ищем?",
+        kb(buttons, per_row=2, extra_rows=nav),
+    )
+
+
+def screen_q_result(sid, subject_index, shift_label=None):
+    s = by_sid(sid)
+    subjects = day_subjects(sid)
+    try:
+        subject = subjects[int(subject_index)]
+    except (TypeError, ValueError, IndexError):
+        return None
+    if s is None:
+        return None
+    blocks = format_by_shift_and_room(classes_with_lesson(sid, subject) or [])
+    head = (f"🔎 <b>{htmllib.escape(subject)}</b> — {htmllib.escape(s['title'])}\n"
+            "<i>только одиночные уроки, без подгрупп и совмещённых</i>")
+    nav = [btn("⬅️ Другой предмет", f"qx:{sid}"), btn("🏠 К датам", "back")]
+    if not blocks:
+        return head + "\n\nВ этот день такого урока у классов нет.", kb([], extra_rows=[nav])
+
+    def render(labels):
+        return "\n".join([head] + [f"\n<b>{htmllib.escape(l)}:</b>\n" + "\n".join(blocks[l]) for l in labels])
+
+    text = render(list(blocks))
+    rows = [nav]
+    if len(text) > 3800:                       # лимит Telegram — 4096: показываем по одной смене
+        label = shift_label if shift_label in blocks else next(iter(blocks))
+        text = render([label])
+        if len(text) > 3900:
+            text = text[:3900].rsplit("\n", 1)[0] + "\n…"
+        rows.insert(0, [btn(("• " if l == label else "") + l, f"qr:{sid}:{subject_index}:{l}") for l in blocks])
+    return text, kb([], extra_rows=rows)
+
+
+def route_callback(data):
+    """Единый разбор нажатий кнопок: 'вид:арг:арг' -> (текст, клавиатура) или None.
+    Его используют и Telegram (оба файла), и VK."""
+    kind, *a = str(data).split(":")
+    if kind == "back":
+        return screen_dates()
+    if kind == "find":
+        return screen_find_grades()
+    if kind == "hol":
+        return screen_holidays()
+    if kind == "fg":
+        return screen_find_letters(a[0])
+    if kind == "fl":
+        return screen_find_subjects(a[0], a[1])
+    if kind == "fs":
+        return screen_next_lesson(a[0], a[1], a[2])
+    if kind == "wk":
+        return screen_weekdays(a[0])
+    if kind == "d":
+        return screen_grades(a[0])
+    if kind == "g":
+        return screen_letters(a[0], a[1])
+    if kind == "c":
+        return screen_schedule(a[0], a[1], a[2])
+    if kind == "q":
+        return screen_q_source()
+    if kind == "qw":
+        return screen_q_weekdays(a[0])
+    if kind == "qd":
+        return screen_q_dates()
+    if kind == "qx":
+        return screen_q_subjects(a[0])
+    if kind == "qr":
+        return screen_q_result(a[0], a[1], a[2] if len(a) > 2 else None)
+    return None
+
+
 def handle_message(msg):
     text = (msg.get("text") or "").strip()
     chat_id = msg["chat"]["id"]
@@ -1046,29 +1335,7 @@ def handle_message(msg):
 
 
 def handle_callback(cb):
-    kind, *a = cb["data"].split(":")
-    if kind == "back":
-        res = screen_dates()
-    elif kind == "find":
-        res = screen_find_grades()
-    elif kind == "hol":
-        res = screen_holidays()
-    elif kind == "fg":
-        res = screen_find_letters(a[0])
-    elif kind == "fl":
-        res = screen_find_subjects(a[0], a[1])
-    elif kind == "fs":
-        res = screen_next_lesson(a[0], a[1], a[2])
-    elif kind == "wk":
-        res = screen_weekdays(a[0])
-    elif kind == "d":
-        res = screen_grades(a[0])
-    elif kind == "g":
-        res = screen_letters(a[0], a[1])
-    elif kind == "c":
-        res = screen_schedule(a[0], a[1], a[2])
-    else:
-        res = None
+    res = route_callback(cb["data"])
     if res is None:
         tg("answerCallbackQuery", callback_query_id=cb["id"],
            text="Это расписание уже удалили, нажми /start", show_alert=True)
@@ -1084,13 +1351,21 @@ def handle_callback(cb):
             raise
 
 
+STOP_EVENT = threading.Event()      # «пора останавливаться» — для запуска внутри приложения (Android), где процесс не убить
+POLL_TIMEOUT = _env_int("POLL_TIMEOUT", 50)
+
+
+def request_stop():
+    STOP_EVENT.set()
+
+
 def refresher():
-    while True:
+    while not STOP_EVENT.is_set():
         try:
             sync_refresh()
         except Exception:
             log.exception("Не удалось обновить папку")
-        time.sleep(REFRESH_SECONDS)
+        STOP_EVENT.wait(REFRESH_SECONDS)
 
 
 def run_bot():
@@ -1101,20 +1376,21 @@ def run_bot():
             break
         except requests.RequestException as e:
             log.error("Нет связи с Telegram (включи VPN на устройстве?): %s", e.__class__.__name__)
-            time.sleep(10)
+            if STOP_EVENT.wait(10):
+                return
         except RuntimeError as e:
             sys.exit(f"Telegram отклонил токен: {e}")
     log.info("Бот запущен: @%s", me.get("username"))
     offset = None
-    while True:
-        params = {"timeout": 50, "allowed_updates": ["message", "callback_query"]}
+    while not STOP_EVENT.is_set():
+        params = {"timeout": POLL_TIMEOUT, "allowed_updates": ["message", "callback_query"]}
         if offset:
             params["offset"] = offset
         try:
             updates = tg("getUpdates", **params)
         except Exception:
             log.exception("Ошибка связи с Telegram, пробую снова")
-            time.sleep(3)
+            STOP_EVENT.wait(3)
             continue
         for u in updates:
             offset = u["update_id"] + 1
@@ -1150,6 +1426,14 @@ def debug():
             for k in [(7, "г"), (8, "ю")]:
                 if k in data:
                     print(f"{k[0]}{k[1]}:", data[k]["lessons"], data[k]["notices"])
+
+
+def entry():
+    """Запуск бота из лаунчера внутри приложения (без отдельного процесса)."""
+    logging.basicConfig(level=logging.INFO)
+    if not BOT_TOKEN:
+        sys.exit("Не задан токен бота")
+    run_bot()
 
 
 if __name__ == "__main__":
