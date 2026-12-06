@@ -67,6 +67,25 @@ nav button i{font-style:normal;font-size:20px}nav button.on{color:var(--ac)}
     <div class="kv"><span>Прокси</span><b id="kvProxy">—</b></div>
    </div>
   </div>
+  <div class="card" id="upCard" style="margin-top:12px">
+   <div class="big" style="font-size:16px">Загрузить расписание вручную</div>
+   <div class="mut" style="margin:4px 0 10px">Если ссылка на облако не работает: нажми «Добавить» и выбери файл <b>.xlsx</b> или архив <b>.zip</b> с таблицами (можно несколько сразу). «Удалить» — убрать загруженные. Бот подхватит их сразу.</div>
+   <input type="file" id="upInput" multiple accept=".xlsx,.zip,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/zip,application/x-zip-compressed" style="display:none">
+   <div class="row" style="gap:8px">
+    <button class="btn ghost" id="upBtn" onclick="$('#upInput').click()">📤 Добавить</button>
+    <button class="btn ghost" id="delBtn" onclick="openDelete()">🗑 Удалить</button>
+   </div>
+   <div id="upDrop" class="mut" style="text-align:center;margin-top:6px">…или перетащи файлы сюда</div>
+   <div id="delPanel" style="display:none;margin-top:10px;border-top:1px solid var(--line);padding-top:10px">
+    <div class="mut" style="margin-bottom:6px">Отметь, что удалить:</div>
+    <div id="delList"></div>
+    <div class="row" style="gap:8px;margin-top:8px">
+     <button class="btn ghost" onclick="closeDelete()">Отмена</button>
+     <button class="btn stop" id="delGo" onclick="doDelete()">Удалить выбранные</button>
+    </div>
+   </div>
+   <div id="upList" style="margin-top:8px"></div>
+  </div>
   <div class="warn" id="needBox" style="display:none">Чтобы запустить бота, заполни обязательные поля в <a href="#" onclick="show('settings');return false">настройках</a>.</div>
   <button class="btn go" id="mainBtn" onclick="toggleBot()">▶ Запустить бота</button>
   <button class="btn ghost" onclick="show('console')">›_ Открыть консоль</button>
@@ -83,6 +102,10 @@ nav button i{font-style:normal;font-size:20px}nav button.on{color:var(--ac)}
   <button class="btn go" onclick="saveAll(true)">Сохранить</button>
   <button class="btn ghost" onclick="resetDefaults()">Вернуть значения по умолчанию</button>
   <div class="mut" style="text-align:center;font-size:12px">Токен, API ID, API hash и ссылка на папку не сбрасываются.</div>
+  <div class="card" id="projCard" style="margin-top:12px;text-align:center;display:none">
+   <div class="mut" style="margin-bottom:6px">Проект</div>
+   <a class="link" id="projLink" target="_blank" rel="noopener"></a>
+  </div>
  </section>
 </main>
 <nav>
@@ -93,6 +116,7 @@ nav button i{font-style:normal;font-size:20px}nav button.on{color:var(--ac)}
 <div class="toast" id="toast"></div>
 <script>
 const $=s=>document.querySelector(s);
+let upFiles=[];
 let schema=null, values={}, errors={}, logText="", logNext=0, clearedAt=0, running=false;
 
 async function api(path, body){
@@ -107,7 +131,13 @@ function show(t){
 }
 
 /* ───── настройки ───── */
+function renderProject(){
+  const u=(values.PROJECT_LINK||"").trim(), ok=/^https?:\/\/\S+$/.test(u);
+  $("#projCard").style.display=ok?"block":"none";
+  if(ok){const a=$("#projLink"); a.href=u; a.textContent=u.replace(/^https?:\/\/(www\.)?/,"")+" ↗"}
+}
 function renderForm(){
+  renderProject();
   const box=$("#form"); box.innerHTML="";
   for(const g of schema.groups){
     const card=document.createElement("div"); card.className="card grp"; card.style.marginBottom="12px";
@@ -125,7 +155,7 @@ function renderForm(){
         const i=document.createElement(f.kind==="textarea"?"textarea":"input"); if(f.kind!=="textarea") i.type=f.secret?"password":"text"; else i.rows=5; i.value=values[f.key]||"";
         i.placeholder=f.placeholder||f.default||""; i.autocomplete="off"; i.autocapitalize="off"; i.spellcheck=false;
         if(f.kind==="number") i.inputMode="numeric";
-        i.oninput=()=>{values[f.key]=i.value}; row.appendChild(i);
+        i.oninput=()=>{values[f.key]=i.value; if(f.key==='PROJECT_LINK')renderProject()}; row.appendChild(i);
         if(f.secret){const e=document.createElement("button"); e.className="eye"; e.textContent="👁"; e.type="button";
           e.onclick=()=>{i.type=i.type==="password"?"text":"password"}; row.appendChild(e)}
         d.appendChild(row);
@@ -149,13 +179,77 @@ function resetDefaults(){
   saveAll(true);
 }
 
+/* ───── загрузка расписания ───── */
+function fmtSize(n){return n>1048576?(n/1048576).toFixed(1)+" МБ":Math.max(1,Math.round(n/1024))+" КБ"}
+function renderUploads(){
+  const box=$("#upList"); box.innerHTML="";
+  for(const f of upFiles){
+    const r=document.createElement("div"); r.className="kv";
+    const a=document.createElement("span"); a.textContent=f.name; a.style.wordBreak="break-all";
+    const b=document.createElement("b"); b.textContent=fmtSize(f.size); r.appendChild(a); r.appendChild(b); box.appendChild(r);
+  }
+  if(upFiles.length){const n=document.createElement("div"); n.className="mut"; n.style.marginTop="6px";
+    n.textContent="Загруженный файл главнее файла с таким же именем из облака."; box.appendChild(n)}
+  $("#delBtn").disabled=!upFiles.length;
+  if(!upFiles.length) closeDelete();
+}
+function openDelete(){
+  if(!upFiles.length)return;
+  const box=$("#delList"); box.innerHTML="";
+  const all=document.createElement("label"); all.className="kv"; all.style.cursor="pointer";
+  all.innerHTML='<span><input type="checkbox" id="delAll"> Выбрать все</span><b></b>'; box.appendChild(all);
+  $("#delAll").onchange=e=>box.querySelectorAll("input.dc").forEach(c=>c.checked=e.target.checked);
+  for(const f of upFiles){
+    const r=document.createElement("label"); r.className="kv"; r.style.cursor="pointer";
+    const a=document.createElement("span"); a.style.wordBreak="break-all";
+    const c=document.createElement("input"); c.type="checkbox"; c.className="dc"; c.value=f.name;
+    a.appendChild(c); a.appendChild(document.createTextNode(" "+f.name));
+    const b=document.createElement("b"); b.textContent=fmtSize(f.size); r.appendChild(a); r.appendChild(b); box.appendChild(r);
+  }
+  $("#delPanel").style.display="block";
+}
+function closeDelete(){const p=$("#delPanel"); if(p)p.style.display="none"}
+async function doDelete(){
+  const names=[...document.querySelectorAll("#delList input.dc:checked")].map(c=>c.value);
+  if(!names.length){toast("Ничего не отмечено");return}
+  if(!confirm("Удалить файлов: "+names.length+"?"))return;
+  const d=(await api("/api/uploads/delete",{names})).data;
+  upFiles=d.files; closeDelete(); renderUploads(); refreshHome(); toast("Удалено: "+names.length);
+}
+async function uploadFiles(list){
+  list=[...list]; if(!list.length)return;
+  const btn=$("#upBtn"); btn.disabled=true; let ok=0;
+  try{
+    for(const f of list){
+      btn.textContent="Загружаю: "+f.name+"…";
+      try{
+        const r=await fetch("/api/upload?name="+encodeURIComponent(f.name),
+          {method:"POST",headers:{"Content-Type":"application/octet-stream","X-Requested-With":"schedulebot"},body:f});
+        const d=await r.json();
+        if(r.ok){ok+=d.saved.length; upFiles=d.files; if(d.skipped&&d.skipped.length)toast("Пропущено: "+d.skipped.slice(0,2).join("; "))}
+        else toast(f.name+": "+(d.error||"ошибка"));
+      }catch(e){toast(f.name+": не удалось загрузить")}
+    }
+  }finally{
+    btn.disabled=false; btn.textContent="📤 Добавить"; $("#upInput").value="";
+    if(upFiles.length) delete errors.SCHEDULE_LINK;
+    renderUploads(); renderForm(); refreshHome();
+    if(ok) toast("Загружено файлов: "+ok+(running?" ✓ бот подхватит сам":" ✓"));
+  }
+}
+$("#upInput").addEventListener("change",e=>uploadFiles(e.target.files));
+const dz=$("#upCard");
+["dragover","dragenter"].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault()}));
+dz.addEventListener("drop",e=>{e.preventDefault(); uploadFiles(e.dataTransfer.files)});
+
 /* ───── главная ───── */
 function refreshHome(mode){
-  const need=schema.fields.filter(f=>f.required&&!(values[f.key]||"").trim());
+  const need=schema.fields.filter(f=>f.required&&!(values[f.key]||"").trim()&&!(f.key==="SCHEDULE_LINK"&&upFiles.length));
   $("#needBox").style.display=need.length?"block":"none";
   mode=mode||((values.API_ID||"").trim()&&(values.API_HASH||"").trim()?"mtproto":"direct");
   $("#kvMode").textContent=mode==="mtproto"?"через MTProto-прокси":"напрямую";
-  const m=(values.SCHEDULE_LINK||"").trim(); $("#kvMail").textContent=m?(m.length>34?m.slice(0,31)+"…":m):"не задан";
+  const m=(values.SCHEDULE_LINK||"").trim(); const up=upFiles.length?`файлов загружено: ${upFiles.length}`:"";
+  $("#kvMail").textContent=(m?(m.length>34?m.slice(0,31)+"…":m):(up?"":"не задан"))+(m&&up?" + ":"")+up;
   $("#kvProxy").textContent=mode!=="mtproto"?"не используется":((values.MTPROXY_LINK||"").trim()?"свой (из настроек)":"авто из "+(values.PROXY_SOURCE||"канала"));
   $("#sub").textContent=mode==="mtproto"?"режим: MTProto-прокси":"режим: напрямую";
 }
@@ -218,9 +312,10 @@ async function copyLog(){
 
 (async function init(){
   schema=(await api("/api/schema")).data;
+  upFiles=(await api("/api/uploads")).data.files; renderUploads();
   const s=(await api("/api/settings")).data; values=s.values; errors={};
   renderForm(); refreshHome(s.mode); pollStatus(); pollLog();
   setInterval(pollStatus,2000); setInterval(pollLog,1000);
-  if(Object.keys(s.errors).some(k=>schema.fields.find(f=>f.key===k&&f.required)&&!(values[k]||"").trim())) show("settings");
+  if(Object.keys(s.errors).some(k=>schema.fields.find(f=>f.key===k&&f.required)&&!(values[k]||"").trim()&&!(k==="SCHEDULE_LINK"&&upFiles.length))) show("settings");
 })();
 </script></body></html>

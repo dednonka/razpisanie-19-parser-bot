@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import sources
+import uploads
 
 FROZEN = bool(getattr(sys, "frozen", False))                 # собрано PyInstaller в .exe
 # HERE — где лежит код и страница (в .exe это временная папка распаковки),
@@ -45,6 +46,8 @@ elif FROZEN:
 else:
     DATA_DIR = HERE
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+UPLOADS_DIR = os.path.join(DATA_DIR, "schedule_uploads")   # расписание, загруженное вручную
+MAX_BODY = 62 * 1024 * 1024
 UI_FILE = os.getenv("LAUNCHER_UI_FILE") or os.path.join(HERE, "launcher_ui.html")
 
 
@@ -88,7 +91,8 @@ FIELDS = [
      "help": "Создай бота у @BotFather командой /newbot и вставь выданный токен."},
     {"key": "SCHEDULE_LINK", "group": "main", "label": "Где лежит расписание (.xlsx)", "default": "",
      "required": True, "placeholder": "https://cloud.mail.ru/public/XXXX/YYYY",
-     "help": "Бот берёт только .xlsx-таблицы. Подходит: публичная папка Облака Mail.ru, Яндекс.Диска "
+     "help": "Можно оставить пустым, если загрузить файлы на Главной («Загрузить расписание»). "
+             "Бот берёт только .xlsx-таблицы. Подходит: публичная папка Облака Mail.ru, Яндекс.Диска "
              "(disk.yandex.ru/d/…) или Google Drive (drive.google.com/drive/folders/…); прямые ссылки на "
              ".xlsx через запятую; папка на этом устройстве (например /sdcard/Download/schedule)."},
     # ── прокси
@@ -117,6 +121,9 @@ FIELDS = [
      "kind": "number", "help": "Как часто бот заглядывает в Облако."},
     {"key": "TZ_OFFSET_HOURS", "group": "extra", "label": "Часовой пояс (UTC+)", "default": "5",
      "kind": "number", "help": "Екатеринбург и Курган — 5, Москва — 3."},
+    {"key": "PROJECT_LINK", "group": "extra", "label": "Ссылка на проект (необязательно)", "default": os.getenv("PROJECT_LINK", ""),
+     "placeholder": "https://github.com/…", "help": "Если задана, в конце настроек появится кликабельная ссылка. "
+                                                     "В Termux можно задать переменной PROJECT_LINK."},
     {"key": "WEATHER_LAT", "group": "extra", "label": "Погода: широта", "default": "55.4410",
      "help": "Координаты города для строки погоды (по умолчанию Курган)."},
     {"key": "WEATHER_LON", "group": "extra", "label": "Погода: долгота", "default": "65.3411"},
@@ -128,7 +135,7 @@ FIELDS = [
      "default": "proxy_state.json"},
 ]
 BY_KEY = {f["key"]: f for f in FIELDS}
-NO_RESET = {"BOT_TOKEN", "SCHEDULE_LINK", "API_ID", "API_HASH"}      # «по умолчанию» их не сбрасывает
+NO_RESET = {"BOT_TOKEN", "SCHEDULE_LINK", "API_ID", "API_HASH", "PROJECT_LINK"}      # «по умолчанию» их не сбрасывает
 
 
 def defaults():
@@ -169,7 +176,9 @@ def validate(v):
     for f in FIELDS:
         k, val = f["key"], str(v.get(f["key"], "")).strip()
         if f.get("required") and not val:
-            err[k] = "Обязательное поле"
+            if k == "SCHEDULE_LINK" and uploads.list_uploads(UPLOADS_DIR):
+                continue                              # есть загруженные вручную файлы — ссылка не нужна
+            err[k] = "Обязательное поле (или загрузи файлы расписания на Главной)" if k == "SCHEDULE_LINK" else "Обязательное поле"
         elif val and f.get("kind") == "number" and not re.fullmatch(r"-?\d+", val):
             err[k] = "Нужно целое число"
     if "BOT_TOKEN" not in err and v.get("BOT_TOKEN") and not re.fullmatch(r"\d+:[\w-]{20,}", v["BOT_TOKEN"].strip()):
@@ -188,6 +197,8 @@ def validate(v):
     link = v.get("MTPROXY_LINK", "").strip()
     if link and not re.search(r"proxy\?.*server=.+&.*port=\d+.*secret=", link):
         err["MTPROXY_LINK"] = "Нужна ссылка вида tg://proxy?server=…&port=…&secret=…"
+    if v.get("PROJECT_LINK", "").strip() and not re.match(r"https?://\S+$", v["PROJECT_LINK"].strip()):
+        err["PROJECT_LINK"] = "Нужна ссылка, начинающаяся с http:// или https://"
     for k in ("WEATHER_LAT", "WEATHER_LON"):
         if v.get(k, "").strip() and not re.fullmatch(r"-?\d+(?:[.,]\d+)?", v[k].strip()):
             err[k] = "Нужно число, например 55.44"
@@ -496,6 +507,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/settings":
             v = load_settings()
             return self._send(200, {"values": v, "errors": validate(v), "mode": bot_mode(v)})
+        if u.path == "/api/uploads":
+            return self._send(200, {"files": uploads.list_uploads(UPLOADS_DIR)})
         if u.path == "/api/status":
             return self._send(200, BOT.status())
         if u.path == "/api/log":
@@ -507,7 +520,30 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"text": text, "next": nxt})
         self._send(404, {"error": "not found"})
 
+    def _upload(self, query):
+        """Сырое тело запроса = файл. Заголовок X-Requested-With нельзя выставить с чужого сайта без CORS."""
+        if self.headers.get("X-Requested-With") != "schedulebot":
+            return self._send(403, {"error": "forbidden"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0 or n > MAX_BODY:
+            return self._send(413, {"error": "Файл пустой или слишком большой"})
+        data = self.rfile.read(n)
+        name = parse_qs(query).get("name", [""])[0]
+        try:
+            saved, skipped = uploads.save_upload(UPLOADS_DIR, name, data)
+        except uploads.UploadError as e:
+            return self._send(400, {"error": str(e)})
+        v = load_settings()
+        return self._send(200, {"saved": saved, "skipped": skipped, "files": uploads.list_uploads(UPLOADS_DIR),
+                                "errors": validate(v)})
+
     def do_POST(self):
+        u = urlparse(self.path)
+        if u.path == "/api/upload" and self._host_ok():
+            return self._upload(u.query)
         if not self._host_ok() or "application/json" not in (self.headers.get("Content-Type") or ""):
             return self._send(403, {"error": "forbidden"})
         path, body = urlparse(self.path).path, self._json()
@@ -521,7 +557,18 @@ class Handler(BaseHTTPRequestHandler):
             errors = validate(v)
             if errors:
                 return self._send(400, {"errors": errors})
-            return self._send(200, {"started": BOT.start(v), **BOT.status()})
+            os.makedirs(UPLOADS_DIR, exist_ok=True)
+            return self._send(200, {"started": BOT.start(dict(v, UPLOADS_DIR=UPLOADS_DIR)), **BOT.status()})
+        if path == "/api/uploads/delete":
+            if body.get("all"):
+                uploads.clear_uploads(UPLOADS_DIR)
+            else:
+                names = body.get("names")
+                if not isinstance(names, list):
+                    names = [body.get("name")]
+                for n in names[:500]:
+                    uploads.delete_upload(UPLOADS_DIR, n)
+            return self._send(200, {"files": uploads.list_uploads(UPLOADS_DIR), "errors": validate(load_settings())})
         if path == "/api/stop":
             return self._send(200, {"stopped": BOT.stop(), **BOT.status()})
         if path == "/api/send":
